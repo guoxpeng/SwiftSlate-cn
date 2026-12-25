@@ -1,5 +1,8 @@
 package com.musheer360.swiftslate.manager
 
+import android.app.KeyguardManager
+import android.content.Context
+import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
@@ -9,6 +12,58 @@ import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+
+/**
+ * Pure helper coordinating Keystore alias creation/verification with fallback when
+ * `setUnlockedDeviceRequired(true)` fails on devices without a secure lock screen or with
+ * OEM Keystore2 quirks (issue #201).
+ *
+ * Existing aliases that protect stored ciphertext are never verified or deleted here:
+ * initialization may run while the device is locked, and throwing away a live key would
+ * permanently destroy stored API keys.
+ */
+internal fun initKeyWithFallback(
+    hasExistingKey: Boolean,
+    hasStoredKeys: Boolean,
+    shouldRequireUnlocked: Boolean,
+    tryCreateAndVerify: (requireUnlocked: Boolean) -> Unit,
+    tryVerifyExisting: () -> Unit,
+    deleteAlias: () -> Unit
+): Boolean {
+    if (!hasExistingKey) {
+        if (shouldRequireUnlocked) {
+            try {
+                tryCreateAndVerify(true)
+                return true
+            } catch (_: Exception) {
+                runCatching { deleteAlias() }
+            }
+        }
+        return try {
+            tryCreateAndVerify(false)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    if (hasStoredKeys) {
+        return true
+    }
+
+    return try {
+        tryVerifyExisting()
+        true
+    } catch (_: Exception) {
+        runCatching { deleteAlias() }
+        try {
+            tryCreateAndVerify(false)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+}
 
 /**
  * Encrypt/decrypt seam for the stored API-key blob.
@@ -29,26 +84,11 @@ internal interface KeyCipher {
     fun decrypt(encrypted: String): String?
 }
 
-/**
- * AES-256-GCM through a non-exportable AndroidKeyStore key.
- *
- * The key is the single point of failure for every stored API key, so it must survive the two
- * ways AndroidKeyStore silently breaks a key:
- *
- * 1. **Uninstall does not reliably delete the key.** On many devices (especially TEE-backed
- *    keystores) the entry survives `adb uninstall`/Play uninstall but is bound to the old app
- *    UID. `containsAlias()` then reports true while every operation throws
- *    `KeyPermanentlyInvalidatedException` — and the old code trusted `containsAlias()`, so after
- *    a reinstall the key could never be generated again and no new API key could ever be saved.
- * 2. **Lock-screen changes invalidate user-auth-bound keys.** The previous
- *    `setUnlockedDeviceRequired(true)` bound the key to the current lock screen, so changing or
- *    removing the PIN/pattern permanently invalidated it, again with no regeneration path.
- *
- * Both are fixed by never trusting a key until it has been exercised, and by regenerating on
- * failure. The old encrypted blob is unrecoverable in those cases anyway, so dropping it loses
- * nothing — the user simply re-adds their keys, which is exactly what the UI already tells them.
- */
-internal class AndroidKeystoreCipher : KeyCipher {
+/** AES-256-GCM through a non-exportable AndroidKeyStore key. */
+internal class AndroidKeystoreCipher(
+    context: Context? = null,
+    hasStoredKeys: () -> Boolean = { true }
+) : KeyCipher {
 
     private companion object {
         const val KEY_ALIAS = "typeslate_secure_key"
@@ -63,6 +103,7 @@ internal class AndroidKeystoreCipher : KeyCipher {
         const val IV_SEPARATOR = "]"
     }
 
+    /** Resolved once: this used to reload the whole KeyStore on every encrypt and decrypt. */
     @Volatile
     private var cachedSecretKey: SecretKey? = null
 
@@ -70,48 +111,53 @@ internal class AndroidKeystoreCipher : KeyCipher {
         private set
 
     init {
-        try {
-            loadOrCreateKey()
+        available = try {
+            val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE)
+            keyStore.load(null)
+            val isDeviceSecure = try {
+                (context?.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager)?.isDeviceSecure ?: false
+            } catch (_: Exception) {
+                false
+            }
+            val shouldRequireUnlocked =
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM && isDeviceSecure
+            val hasExistingKey = keyStore.containsAlias(KEY_ALIAS)
+            initKeyWithFallback(
+                hasExistingKey = hasExistingKey,
+                hasStoredKeys = if (hasExistingKey) hasStoredKeys() else false,
+                shouldRequireUnlocked = shouldRequireUnlocked,
+                tryCreateAndVerify = { requireUnlocked ->
+                    try {
+                        cachedSecretKey = null
+                        generateKey(requireUnlocked)
+                        verifyEncryptInit()
+                    } catch (e: Exception) {
+                        android.util.Log.w("KeyCipher", "Key init failed (requireUnlocked=$requireUnlocked)", e)
+                        throw e
+                    }
+                },
+                tryVerifyExisting = {
+                    try {
+                        verifyEncryptInit()
+                    } catch (e: Exception) {
+                        android.util.Log.w("KeyCipher", "Existing unused key failed verification", e)
+                        throw e
+                    }
+                },
+                deleteAlias = {
+                    cachedSecretKey = null
+                    if (keyStore.containsAlias(KEY_ALIAS)) {
+                        keyStore.deleteEntry(KEY_ALIAS)
+                    }
+                }
+            )
         } catch (e: Exception) {
             android.util.Log.e("KeyCipher", "Keystore init failed", e)
-            available = false
+            false
         }
     }
 
-    /**
-     * Loads the key from AndroidKeyStore, generating it first if missing, and regenerating it if
-     * the existing entry is stale or invalidated. A key is only trusted once it can complete a
-     * real encrypt, because a stale post-uninstall key loads fine and only fails on use.
-     */
-    private fun loadOrCreateKey(): SecretKey {
-        val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE)
-        keyStore.load(null)
-
-        val existing = if (keyStore.containsAlias(KEY_ALIAS)) {
-            try {
-                keyStore.getKey(KEY_ALIAS, null) as? SecretKey
-            } catch (_: Exception) {
-                null
-            }
-        } else {
-            null
-        }
-
-        if (existing != null && isUsable(existing)) {
-            cachedSecretKey = existing
-            return existing
-        }
-
-        // Missing, stale, or invalidated: drop it (best effort) and mint a fresh key.
-        try {
-            if (keyStore.containsAlias(KEY_ALIAS)) keyStore.deleteEntry(KEY_ALIAS)
-        } catch (_: Exception) {
-            // Some builds throw when deleting an invalidated key; continue and generate anyway.
-        }
-        return generateKey(keyStore)
-    }
-
-    private fun generateKey(keyStore: KeyStore): SecretKey {
+    private fun generateKey(requireUnlocked: Boolean) {
         val keyGenerator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
         keyGenerator.init(
             KeyGenParameterSpec.Builder(
@@ -121,38 +167,38 @@ internal class AndroidKeystoreCipher : KeyCipher {
                 .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
                 .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
                 .setKeySize(256)
-                // Deliberately NO setUnlockedDeviceRequired(true): binding the key to the current
-                // lock screen means changing/removing the PIN permanently invalidates it and
-                // bricks key storage. The real protection is the non-exportable TEE-backed key
-                // itself; the accessibility service only decrypts while the user is typing, so
-                // the unlocked-device requirement added fragility without meaningful security.
+                .apply {
+                    // Keys are only ever needed while the user is actively typing, so
+                    // requiring an unlocked device costs nothing and stops the stored
+                    // API keys from being decryptable on a locked device.
+                    //
+                    // Gated to Android 15+ (issue #141) and verified with a fallback when
+                    // generation or Cipher.init fails (issue #201) — e.g. devices without
+                    // a secure lock screen or with OEM Keystore2 quirks.
+                    if (requireUnlocked && Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+                        setUnlockedDeviceRequired(true)
+                    }
+                }
                 .build()
         )
         keyGenerator.generateKey()
-        val key = keyStore.getKey(KEY_ALIAS, null) as? SecretKey
-            ?: throw IllegalStateException("Keystore key missing after generation")
-        cachedSecretKey = key
-        return key
     }
 
-    /** True when [key] can complete a real operation — catches stale and invalidated keys. */
-    private fun isUsable(key: SecretKey): Boolean = try {
-        val probe = Cipher.getInstance(TRANSFORMATION)
-        probe.init(Cipher.ENCRYPT_MODE, key)
-        probe.doFinal(ByteArray(16))
-        true
-    } catch (_: Exception) {
-        false
+    private fun verifyEncryptInit() {
+        val key = secretKey() ?: throw IllegalStateException("Keystore key unavailable")
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, key)
     }
 
     @Synchronized
     private fun secretKey(): SecretKey? {
         cachedSecretKey?.let { return it }
         return try {
-            loadOrCreateKey()
+            val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE)
+            keyStore.load(null)
+            (keyStore.getKey(KEY_ALIAS, null) as? SecretKey)?.also { cachedSecretKey = it }
         } catch (e: Exception) {
             android.util.Log.e("KeyCipher", "Failed to get secret key", e)
-            available = false
             null
         }
     }
@@ -163,17 +209,19 @@ internal class AndroidKeystoreCipher : KeyCipher {
         return try {
             doEncrypt(key, plainText)
         } catch (e: Exception) {
-            // The cached key can be invalidated after load (lock-screen change, restored backup).
-            // Regenerate once and retry; the old encrypted blob is unrecoverable in that case anyway.
+            // Local compat: a key can be invalidated after init (stale post-uninstall entry bound
+            // to the old UID, lock-screen change). Upstream init deliberately never deletes an
+            // alias protecting stored keys, but once encrypt itself fails the old blob is
+            // unrecoverable anyway — regenerate without the unlocked-device requirement and
+            // retry once so new API keys can still be saved.
+            android.util.Log.w("KeyCipher", "Encrypt failed, regenerating key", e)
             cachedSecretKey = null
+            val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE)
+            keyStore.load(null)
+            runCatching { if (keyStore.containsAlias(KEY_ALIAS)) keyStore.deleteEntry(KEY_ALIAS) }
+            generateKey(requireUnlocked = false)
             val fresh = secretKey() ?: throw IllegalStateException("Keystore unavailable")
-            try {
-                doEncrypt(fresh, plainText)
-            } catch (e2: Exception) {
-                android.util.Log.e("KeyCipher", "Encrypt failed after regeneration", e2)
-                available = false
-                throw e2
-            }
+            doEncrypt(fresh, plainText)
         }
     }
 
@@ -191,17 +239,14 @@ internal class AndroidKeystoreCipher : KeyCipher {
         val parts = encrypted.split(IV_SEPARATOR)
         if (parts.size != 2) return null
         return try {
-            doDecrypt(secretKey() ?: return null, parts)
+            val iv = Base64.decode(parts[0], Base64.NO_WRAP)
+            val body = Base64.decode(parts[1], Base64.NO_WRAP)
+            val key = secretKey() ?: return null
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
+            String(cipher.doFinal(body), StandardCharsets.UTF_8)
         } catch (_: Exception) {
             null
         }
-    }
-
-    private fun doDecrypt(key: SecretKey, parts: List<String>): String {
-        val iv = Base64.decode(parts[0], Base64.NO_WRAP)
-        val body = Base64.decode(parts[1], Base64.NO_WRAP)
-        val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
-        return String(cipher.doFinal(body), StandardCharsets.UTF_8)
     }
 }

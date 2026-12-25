@@ -245,7 +245,7 @@ SwiftSlate 还内置 **4 条剪贴板命令**，完全离线工作，使用 Andr
 
 | 要求 | 说明 |
 |:------------|:--------|
-| **Android 设备** | Android 6.0+（API 23 及以上） |
+| **Android 设备** | Android 8.0+（API 26 及以上） |
 | **API 密钥** | 在 [aistudio.google.com](https://aistudio.google.com) 免费申请 Gemini 密钥，或用 Groq / 任意 OpenAI 兼容提供方的密钥。*文本替换命令不需要。* |
 
 ### 安装
@@ -555,7 +555,7 @@ App 自动跟随系统语言，其他情况回退到英语。
 <tr><td><strong>核心服务</strong></td><td>Android 无障碍服务</td></tr>
 <tr><td><strong>构建系统</strong></td><td>Gradle + Kotlin DSL</td></tr>
 <tr><td><strong>Java 目标</strong></td><td>JDK 17</td></tr>
-<tr><td><strong>最低 SDK</strong></td><td>API 23（Android 6.0）</td></tr>
+<tr><td><strong>最低 SDK</strong></td><td>API 26（Android 8.0）</td></tr>
 <tr><td><strong>目标 SDK</strong></td><td>API 36</td></tr>
 </table>
 

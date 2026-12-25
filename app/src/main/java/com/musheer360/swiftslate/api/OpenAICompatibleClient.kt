@@ -14,6 +14,17 @@ class OpenAICompatibleClient {
 
     companion object {
         private val HTTP_PREFIX_REGEX = Regex("^HTTP_\\d+:\\s*")
+
+        internal fun buildModelProbePaths(baseUrl: String, includeFallbackPaths: Boolean = true): List<String> {
+            val trimmed = baseUrl.trimEnd('/')
+            return when {
+                !includeFallbackPaths -> listOf("$trimmed/models")
+                trimmed.endsWith("/v1", ignoreCase = true) ->
+                    listOf("$trimmed/models", "$trimmed/api/tags", "$trimmed/api/models")
+                else ->
+                    listOf("$trimmed/v1/models", "$trimmed/models", "$trimmed/api/tags", "$trimmed/api/models")
+            }
+        }
     }
 
     suspend fun validateKey(apiKey: String, endpoint: String): Result<String> = withContext(Dispatchers.IO) {
@@ -55,7 +66,7 @@ class OpenAICompatibleClient {
                     404 -> {
                         // Some local servers (Ollama) only serve the OpenAI-compatible API
                         // under /v1; the stored endpoint may just be missing that suffix.
-                        connection?.disconnect()
+                        connection.disconnect()
                         connection = null
                         if (probeModels("$baseUrl/v1/models", apiKey)) {
                             Result.failure(Exception(ApiClientUtils.NEEDS_V1_MARKER))
@@ -123,7 +134,11 @@ class OpenAICompatibleClient {
      * [apiKey] may be null: local servers without a configured key (Ollama, LM Studio,
      * llama.cpp) want no Authorization header at all, and sending a placeholder helps nobody.
      */
-    suspend fun fetchModels(apiKey: String?, endpoint: String): Result<List<String>> = withContext(Dispatchers.IO) {
+    suspend fun fetchModels(
+        apiKey: String?,
+        endpoint: String,
+        includeFallbackPaths: Boolean = true
+    ): Result<List<String>> = withContext(Dispatchers.IO) {
         if (EndpointValidator.validate(endpoint) != EndpointValidator.Error.NONE) {
             return@withContext Result.failure(Exception("Endpoint must be https:// or an http:// private-LAN address"))
         }
@@ -132,7 +147,7 @@ class OpenAICompatibleClient {
         // Set on the first 2xx, whatever the body: a server that answered is reachable even
         // when it lists no models, so "No models found" must win over a 404 seen elsewhere.
         var reachable = false
-        for (path in listOf("$baseUrl/v1/models", "$baseUrl/models", "$baseUrl/api/tags", "$baseUrl/api/models")) {
+        for (path in buildModelProbePaths(baseUrl, includeFallbackPaths)) {
             val probe = try {
                 httpGet(path, apiKey)
             } catch (e: Exception) {
@@ -200,17 +215,33 @@ class OpenAICompatibleClient {
         useJsonObjectMode: Boolean = false,
         extraParams: Map<String, Any> = emptyMap()
     ): Result<GenerateResult> = withContext(Dispatchers.IO) {
-        var result = doGenerate(prompt, text, apiKey, model, temperature, endpoint, useJsonObjectMode, extraParams)
+        var result = doGenerate(prompt, text, apiKey, model, temperature, endpoint, useJsonObjectMode, extraParams, includeTemperature = true)
 
         // Retry once for transient network/server errors (with 1.5s backoff)
         if (result.isFailure && result.exceptionOrNull().isTransientNetwork()) {
             kotlinx.coroutines.delay(1500)
-            result = doGenerate(prompt, text, apiKey, model, temperature, endpoint, useJsonObjectMode, extraParams)
+            result = doGenerate(prompt, text, apiKey, model, temperature, endpoint, useJsonObjectMode, extraParams, includeTemperature = true)
+        }
+
+        // Some newer/reasoning models (e.g. gpt-6-luna, o1, gpt-5) reject non-default temperature
+        // with HTTP 400/422. Retry once without temperature so they work transparently.
+        if (result.isFailure && isTemperatureRejection(result.exceptionOrNull())) {
+            result = doGenerate(prompt, text, apiKey, model, temperature, endpoint, useJsonObjectMode, extraParams, includeTemperature = false)
+            if (result.isFailure && result.exceptionOrNull().isTransientNetwork()) {
+                kotlinx.coroutines.delay(1500)
+                result = doGenerate(prompt, text, apiKey, model, temperature, endpoint, useJsonObjectMode, extraParams, includeTemperature = false)
+            }
         }
 
         val cleaned = stripHttpPrefix(result.map { it.text })
         val meta = result.getOrNull()
         cleaned.map { GenerateResult(it, meta?.structuredOutputFailed == true, meta?.truncated == true) }
+    }
+
+    private fun isTemperatureRejection(error: Throwable?): Boolean {
+        val msg = error?.message ?: return false
+        return (msg.startsWith("HTTP_400:") || msg.startsWith("HTTP_422:")) &&
+            ApiClientUtils.isUnsupportedTemperatureError(msg)
     }
 
     private fun stripHttpPrefix(result: Result<String>): Result<String> {
@@ -230,7 +261,8 @@ class OpenAICompatibleClient {
         temperature: Double,
         endpoint: String,
         withJsonObject: Boolean = false,
-        extraParams: Map<String, Any> = emptyMap()
+        extraParams: Map<String, Any> = emptyMap(),
+        includeTemperature: Boolean = true
     ): Result<GenerateResult> {
         if (EndpointValidator.validate(endpoint) != EndpointValidator.Error.NONE) {
             return Result.failure(Exception("Endpoint must be https:// or an http:// private-LAN address"))
@@ -241,7 +273,9 @@ class OpenAICompatibleClient {
             connection = ProxyManager.openConnection("$baseUrl/chat/completions")
             connection.requestMethod = "POST"
             connection.setRequestProperty("Content-Type", "application/json")
-            connection.setRequestProperty("Authorization", "Bearer $apiKey")
+            if (apiKey.isNotBlank()) {
+                connection.setRequestProperty("Authorization", "Bearer $apiKey")
+            }
             connection.doOutput = true
             connection.connectTimeout = 30_000
             connection.readTimeout = 60_000
@@ -265,7 +299,9 @@ class OpenAICompatibleClient {
                         put("content", ApiClientUtils.wrapUserText(text))
                     })
                 })
-                put("temperature", temperature)
+                if (includeTemperature) {
+                    put("temperature", temperature)
+                }
                 if (withJsonObject) {
                     put("response_format", JSONObject().apply {
                         put("type", "json_object")

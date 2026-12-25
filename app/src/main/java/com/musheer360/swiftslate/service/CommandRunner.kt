@@ -9,6 +9,8 @@ import com.musheer360.swiftslate.api.GeminiClient
 import com.musheer360.swiftslate.api.OpenAICompatibleClient
 import com.musheer360.swiftslate.manager.KeyManager
 import com.musheer360.swiftslate.model.PrefKeys
+import com.musheer360.swiftslate.model.ProviderType
+import com.musheer360.swiftslate.provider.EndpointValidator
 import com.musheer360.swiftslate.provider.Providers
 import com.musheer360.swiftslate.provider.Transport
 import java.util.Locale
@@ -47,22 +49,60 @@ suspend fun runTextCommand(
     text: String,
     onFirstAttempt: () -> Unit = {}
 ): CommandOutcome {
-    // keys_keystore_error rather than a "reinstall" message: the usual cause is the Keystore key
-    // being invalidated by a lock-screen change, where re-adding the keys is enough.
-    if (!keyManager.keystoreAvailable) {
-        return CommandOutcome.Unavailable(context.getString(R.string.keys_keystore_error))
-    }
-
     val prefs = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
     val provider = Providers.forType(prefs.getString(PrefKeys.PROVIDER_TYPE, null))
     val model = provider.sanitizeModel(prefs.getString(provider.modelPrefKey, provider.defaultModel))
     val endpoint = provider.resolveEndpoint(prefs.getString(PrefKeys.CUSTOM_ENDPOINT, "") ?: "")
+    val allowKeyless = provider.type == ProviderType.CUSTOM && EndpointValidator.isPrivateEndpoint(endpoint)
+
+    // keys_keystore_error rather than a "reinstall" message: the usual cause is the Keystore key
+    // being invalidated by a lock-screen change, where re-adding the keys is enough.
+    if (!keyManager.keystoreAvailable && !allowKeyless) {
+        return CommandOutcome.Unavailable(context.getString(R.string.keys_keystore_error))
+    }
     if (!provider.isConfigured(model, endpoint)) {
         return CommandOutcome.Unavailable(context.getString(R.string.toast_custom_not_configured))
     }
     val temperature = prefs.getFloat(PrefKeys.TEMPERATURE, DEFAULT_TEMPERATURE).toDouble()
     val useStructuredOutput = System.currentTimeMillis() -
         prefs.getLong(PrefKeys.STRUCTURED_OUTPUT_DISABLED_AT, 0L) > STRUCTURED_OUTPUT_RETRY_MS
+
+    val providerKeys = if (keyManager.keystoreAvailable) keyManager.getKeys(provider.type) else emptyList()
+    if (providerKeys.isEmpty() && allowKeyless) {
+        onFirstAttempt()
+        val result = openAIClient.generate(
+            prompt, text, "", model, temperature, endpoint,
+            useJsonObjectMode = provider.useJsonObjectMode(useStructuredOutput),
+            extraParams = provider.reasoningParams(model)
+        )
+        result.onSuccess { generated ->
+            if (ApiClientUtils.isModelRefusal(generated.text)) return CommandOutcome.Refusal
+            if (generated.structuredOutputFailed) {
+                prefs.edit()
+                    .putLong(PrefKeys.STRUCTURED_OUTPUT_DISABLED_AT, System.currentTimeMillis())
+                    .apply()
+            }
+            val outputText = if (generated.truncated) {
+                generated.text + "\n\n" + context.getString(R.string.note_response_truncated)
+            } else {
+                generated.text
+            }
+            return CommandOutcome.Success(outputText)
+        }
+        val error = result.exceptionOrNull()
+        val raw = error?.message ?: ""
+        val apiError = (error as? ApiException)?.apiError
+        val lower = raw.lowercase(Locale.ROOT)
+        val isPermissionError = apiError is ApiError.InvalidKey &&
+            !raw.contains(ApiClientUtils.SIGNIN_REQUIRED_MARKER) &&
+            (lower.contains("permission") ||
+                lower.contains("does not have access") ||
+                lower.contains("not been used in project"))
+        return CommandOutcome.Failure(
+            if (isPermissionError) context.getString(R.string.error_no_model_access)
+            else context.getString(ErrorMessages.map(raw))
+        )
+    }
 
     var lastErrorMsg: String? = null
     var lastErrorWasRateLimit = false
@@ -73,9 +113,9 @@ suspend fun runTextCommand(
 
     // One attempt per configured key; getNextKey skips the ones already tried, plus any that are
     // benched for rate limiting or known-invalid.
-    val maxAttempts = keyManager.getKeys().size.coerceAtLeast(1)
+    val maxAttempts = providerKeys.size.coerceAtLeast(1)
     while (tried.size < maxAttempts) {
-        val key = keyManager.getNextKey(tried) ?: break
+        val key = keyManager.getNextKey(tried, provider.type) ?: break
         tried.add(key)
         if (!started) {
             started = true
@@ -135,7 +175,7 @@ suspend fun runTextCommand(
                     // Never bench the last remaining key: with no fallback to rotate to, the
                     // 15-minute invalid mark just turned every later trigger into "all keys
                     // invalid" with no recovery path until a process restart.
-                    if (keyManager.getKeys().size > 1) {
+                    if (keyManager.getKeys(provider.type).size > 1) {
                         keyManager.markInvalid(key)
                     }
                 }
@@ -152,7 +192,7 @@ suspend fun runTextCommand(
         }
     }
 
-    val waitMs = keyManager.getShortestWaitTimeMs()
+    val waitMs = keyManager.getShortestWaitTimeMs(provider.type)
     val failedKey = lastFailedKey
     val raw = lastErrorMsg
     return CommandOutcome.Failure(
@@ -168,13 +208,13 @@ suspend fun runTextCommand(
             lastErrorWasPermission -> context.getString(R.string.error_no_model_access)
             raw != null -> {
                 val mapped = ErrorMessages.map(raw)
-                if (mapped == R.string.error_invalid_key && failedKey != null && keyManager.getKeys().size > 1) {
+                if (mapped == R.string.error_invalid_key && failedKey != null && keyManager.getKeys(provider.type).size > 1) {
                     context.getString(R.string.error_invalid_key_with_hint, "••••" + failedKey.takeLast(4))
                 } else {
                     context.getString(mapped)
                 }
             }
-            keyManager.getKeys().isEmpty() -> context.getString(R.string.toast_no_keys)
+            keyManager.getKeys(provider.type).isEmpty() -> context.getString(R.string.toast_no_keys)
             else -> context.getString(R.string.toast_all_keys_invalid)
         }
     )

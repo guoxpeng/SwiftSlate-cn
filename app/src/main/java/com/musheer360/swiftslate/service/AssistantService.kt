@@ -13,7 +13,6 @@ import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 import android.util.Log
-import android.view.HapticFeedbackConstants
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import com.musheer360.swiftslate.api.GeminiClient
@@ -107,6 +106,8 @@ class AssistantService : AccessibilityService() {
      * could be applied to the wrong field — exactly the corruption the check exists to prevent.
      */
     private fun sourceId(source: AccessibilityNodeInfo): String = source.hashCode().toString()
+
+    private enum class HapticKind { CONFIRM, REJECT }
 
     private companion object {
         const val TAG = "SwiftSlateService"
@@ -370,12 +371,12 @@ class AssistantService : AccessibilityService() {
                             if (!replacerOk) {
                                 // Don't record an undo point, a CONFIRM haptic or a usage stat
                                 // for a replacement the field silently refused.
-                                performHapticFeedback(HapticFeedbackConstants.REJECT)
+                                performHapticFeedback(HapticKind.REJECT)
                                 showToast(getString(R.string.toast_replace_failed))
                             } else {
                                 lastOriginalText = precedingText
                                 lastUndoSourceId = sourceId(source)
-                                performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+                                performHapticFeedback(HapticKind.CONFIRM)
                                 statsManager.recordUsage(command.trigger)
                             }
                         }
@@ -538,18 +539,6 @@ class AssistantService : AccessibilityService() {
     }
 
     private fun processCommand(source: AccessibilityNodeInfo, text: String, command: Command) {
-        if (!keyManager.keystoreAvailable) {
-            // keys_keystore_error rather than toast_keystore_unavailable: the latter tells the
-            // user to reinstall, which destroys every key, command and setting, and does not
-            // address the usual cause (the KeyStore key being invalidated by a lock-screen
-            // change, where re-adding the keys is enough). Both strings are already localized.
-            handler.post { overlayToast.show(getString(R.string.keys_keystore_error)) }
-            cancelWatchdog()
-            isProcessing.set(false)
-            recycleIfUnowned(source)
-            return
-        }
-
         currentJob = serviceScope.launch {
             val thisJob = coroutineContext[Job]
             val originalText = text
@@ -575,25 +564,25 @@ class AssistantService : AccessibilityService() {
                             // The field rejected the write. Restore the user's text, and don't
                             // record an undo point or a CONFIRM haptic for text that never landed.
                             replaceText(source, originalText)
-                            performHapticFeedback(HapticFeedbackConstants.REJECT)
+                            performHapticFeedback(HapticKind.REJECT)
                             showToast(getString(R.string.toast_replace_failed))
                         } else {
                             lastOriginalText = originalText
                             lastUndoSourceId = sourceId(source)
-                            performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+                            performHapticFeedback(HapticKind.CONFIRM)
                             statsManager.recordUsage(command.trigger)
                         }
                     }
                     is CommandOutcome.Refusal -> {
                         replaceText(source, originalText)
-                        performHapticFeedback(HapticFeedbackConstants.REJECT)
+                        performHapticFeedback(HapticKind.REJECT)
                         showToast(getString(R.string.error_safety_blocked))
                     }
                     // Nothing was sent, so there is nothing to restore.
                     is CommandOutcome.Unavailable -> showToast(outcome.message)
                     is CommandOutcome.Failure -> {
                         val restoredOk = !fieldWasAltered || replaceText(source, originalText)
-                        performHapticFeedback(HapticFeedbackConstants.REJECT)
+                        performHapticFeedback(HapticKind.REJECT)
                         showToast(
                             if (restoredOk) outcome.message
                             else getString(R.string.toast_restore_failed) + "\n" + outcome.message
@@ -652,15 +641,15 @@ class AssistantService : AccessibilityService() {
                 val previousText = lastOriginalText
                 val undoId = lastUndoSourceId
                 if (previousText == null || undoId != sourceId(source)) {
-                    performHapticFeedback(HapticFeedbackConstants.REJECT)
+                    performHapticFeedback(HapticKind.REJECT)
                     showToast(getString(R.string.toast_nothing_to_undo))
                 } else if (replaceText(source, previousText)) {
                     // Commit the new undo point only after the write succeeded. Doing it first
                     // meant a silently-failed replace destroyed the saved original text.
                     lastOriginalText = currentText
-                    performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+                    performHapticFeedback(HapticKind.CONFIRM)
                 } else {
-                    performHapticFeedback(HapticFeedbackConstants.REJECT)
+                    performHapticFeedback(HapticKind.REJECT)
                     showToast(getString(R.string.toast_undo_failed))
                 }
             } catch (e: CancellationException) {
@@ -689,7 +678,7 @@ class AssistantService : AccessibilityService() {
                     trigger.endsWith("copy") -> {
                         val textToCopy = precedingText.trim()
                         if (textToCopy.isEmpty()) {
-                            performHapticFeedback(HapticFeedbackConstants.REJECT)
+                            performHapticFeedback(HapticKind.REJECT)
                             showToast(getString(R.string.toast_nothing_to_copy))
                         } else {
                             // The success decision must be made OUTSIDE the inner withContext:
@@ -704,11 +693,11 @@ class AssistantService : AccessibilityService() {
                                 withContext(Dispatchers.Main) {
                                     clipboard.setPrimaryClip(ClipData.newPlainText("SwiftSlate", textToCopy))
                                 }
-                                performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+                                performHapticFeedback(HapticKind.CONFIRM)
                                 showToast(getString(R.string.toast_copied))
                                 statsManager.recordUsage(command.trigger)
                             } else {
-                                performHapticFeedback(HapticFeedbackConstants.REJECT)
+                                performHapticFeedback(HapticKind.REJECT)
                                 showToast(getString(R.string.toast_replace_failed))
                             }
                         }
@@ -716,7 +705,7 @@ class AssistantService : AccessibilityService() {
                     trigger.endsWith("cut") -> {
                         val textToCut = precedingText.trim()
                         if (textToCut.isEmpty()) {
-                            performHapticFeedback(HapticFeedbackConstants.REJECT)
+                            performHapticFeedback(HapticKind.REJECT)
                             showToast(getString(R.string.toast_nothing_to_cut))
                         } else {
                             val wrote = withContext(Dispatchers.Main) {
@@ -729,12 +718,12 @@ class AssistantService : AccessibilityService() {
                                 withContext(Dispatchers.Main) {
                                     clipboard.setPrimaryClip(ClipData.newPlainText("SwiftSlate", textToCut))
                                 }
-                                performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+                                performHapticFeedback(HapticKind.CONFIRM)
                                 showToast(getString(R.string.toast_cut))
                                 statsManager.recordUsage(command.trigger)
                             } else {
                                 // Never claim "Cut to clipboard" while the text is still there.
-                                performHapticFeedback(HapticFeedbackConstants.REJECT)
+                                performHapticFeedback(HapticKind.REJECT)
                                 showToast(getString(R.string.toast_replace_failed))
                             }
                         }
@@ -783,7 +772,7 @@ class AssistantService : AccessibilityService() {
         if (pasted != null) {
             lastOriginalText = precedingText
             lastUndoSourceId = sourceId(source)
-            performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+            performHapticFeedback(HapticKind.CONFIRM)
             statsManager.recordUsage(command.trigger)
             return
         }
@@ -793,17 +782,17 @@ class AssistantService : AccessibilityService() {
         // it last copied itself.
         val fallback = lastCopiedText
         if (fallback.isNullOrEmpty()) {
-            performHapticFeedback(HapticFeedbackConstants.REJECT)
+            performHapticFeedback(HapticKind.REJECT)
             showToast(getString(R.string.toast_clipboard_empty))
             return
         }
         if (replaceText(source, keepPrefix + fallback)) {
             lastOriginalText = precedingText
             lastUndoSourceId = sourceId(source)
-            performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+            performHapticFeedback(HapticKind.CONFIRM)
             statsManager.recordUsage(command.trigger)
         } else {
-            performHapticFeedback(HapticFeedbackConstants.REJECT)
+            performHapticFeedback(HapticKind.REJECT)
             showToast(getString(R.string.toast_replace_failed))
         }
     }
@@ -1082,32 +1071,31 @@ class AssistantService : AccessibilityService() {
         overlayToast.show(msg)
     }
 
-    @Suppress("DEPRECATION")
-    private fun performHapticFeedback(feedbackType: Int) {
+    private fun performHapticFeedback(feedbackType: HapticKind) {
         handler.post {
             try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     val vibratorManager = getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager
                     val vibrator = vibratorManager.defaultVibrator
                     when (feedbackType) {
-                        HapticFeedbackConstants.CONFIRM ->
+                        HapticKind.CONFIRM ->
                             vibrator.vibrate(VibrationEffect.createPredefined(VibrationEffect.EFFECT_TICK))
-                        HapticFeedbackConstants.REJECT ->
+                        HapticKind.REJECT ->
                             vibrator.vibrate(VibrationEffect.createPredefined(VibrationEffect.EFFECT_DOUBLE_CLICK))
                     }
                 } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     @Suppress("DEPRECATION")
                     val vibrator = getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
                     when (feedbackType) {
-                        HapticFeedbackConstants.CONFIRM ->
+                        HapticKind.CONFIRM ->
                             vibrator.vibrate(VibrationEffect.createPredefined(VibrationEffect.EFFECT_TICK))
-                        HapticFeedbackConstants.REJECT ->
+                        HapticKind.REJECT ->
                             vibrator.vibrate(VibrationEffect.createPredefined(VibrationEffect.EFFECT_DOUBLE_CLICK))
                     }
                 } else {
                     @Suppress("DEPRECATION")
                     val vibrator = getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
-                    vibrator.vibrate(50)
+                    vibrator.vibrate(VibrationEffect.createOneShot(50, VibrationEffect.DEFAULT_AMPLITUDE))
                 }
             } catch (_: Exception) {}
         }

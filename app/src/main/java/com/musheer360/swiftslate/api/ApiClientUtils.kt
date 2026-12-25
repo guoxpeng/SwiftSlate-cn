@@ -101,9 +101,10 @@ internal object ApiClientUtils {
             // OpenAI-style providers nest the message in an object; local servers (Ollama)
             // put a plain string in "error". Reading only the nested shape dropped the
             // latter, so every Ollama 401 degraded to the canned "Invalid API key".
-            when (val err = errorJson.opt("error")) {
-                is String -> err
-                is JSONObject -> err.optString("message", "")
+            val err = errorJson.opt("error")
+            when {
+                err is String -> err
+                err is JSONObject -> err.optString("message", "")
                 else -> ""
             }
         } catch (_: Exception) {
@@ -194,6 +195,20 @@ internal object ApiClientUtils {
     fun sanitizeErrorForUser(responseCode: Int, errorBody: String, fallbackMessage: String): String {
         val apiMessage = extractApiErrorMessage(errorBody)
         return if (apiMessage.isNotEmpty()) apiMessage else fallbackMessage
+    }
+
+    /**
+     * Whether a 400/422 error message indicates the model rejects the `temperature`
+     * sampling parameter (e.g. OpenAI reasoning/newer models such as gpt-6-luna / o1 / gpt-5).
+     */
+    fun isUnsupportedTemperatureError(errorMessage: String): Boolean {
+        if (errorMessage.isBlank()) return false
+        val lower = errorMessage.lowercase(Locale.ROOT)
+        if (!lower.contains("temperature")) return false
+        return lower.contains("unsupported") ||
+            lower.contains("not supported") ||
+            lower.contains("does not support") ||
+            lower.contains("only the default")
     }
 
     /** Provider machine-readable reason, e.g. Groq's error.code (json_validate_failed). */

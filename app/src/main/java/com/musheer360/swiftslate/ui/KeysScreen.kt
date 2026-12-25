@@ -31,10 +31,12 @@ import com.musheer360.swiftslate.api.ApiClientUtils
 import com.musheer360.swiftslate.api.GeminiClient
 import com.musheer360.swiftslate.api.OpenAICompatibleClient
 import com.musheer360.swiftslate.manager.KeyManager
+import com.musheer360.swiftslate.manager.ProviderModelsCache
 import com.musheer360.swiftslate.model.PrefKeys
 import com.musheer360.swiftslate.model.ProviderType
 import com.musheer360.swiftslate.provider.Providers
 import com.musheer360.swiftslate.provider.Transport
+import com.musheer360.swiftslate.ui.components.LocalSlateRhythm
 import com.musheer360.swiftslate.ui.components.ScreenTitle
 import com.musheer360.swiftslate.ui.components.SlateCard
 import com.musheer360.swiftslate.ui.components.SlateItemCard
@@ -60,9 +62,11 @@ fun KeysScreen(keyManager: KeyManager, prefs: SharedPreferences) {
     val scope = rememberCoroutineScope()
     val geminiClient = remember { GeminiClient() }
     val openAIClient = remember { OpenAICompatibleClient() }
+    val providerType = ProviderType.sanitize(prefs.getString(PrefKeys.PROVIDER_TYPE, null))
 
-    LaunchedEffect(Unit) {
-        keys = withContext(Dispatchers.IO) { keyManager.getKeys() }
+    LaunchedEffect(providerType) {
+        keys = emptyList()
+        keys = withContext(Dispatchers.IO) { keyManager.getKeys(providerType) }
     }
 
     val validAddedMsg = stringResource(R.string.keys_valid_added)
@@ -73,12 +77,13 @@ fun KeysScreen(keyManager: KeyManager, prefs: SharedPreferences) {
     val signinRequiredMsg = stringResource(R.string.error_provider_auth_required)
     val endpointNeedsV1Msg = stringResource(R.string.keys_endpoint_needs_v1)
     val regionBlockedMsg = stringResource(R.string.error_region_blocked)
+    val rhythm = LocalSlateRhythm.current
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .graphicsLayer { } // Creates a hardware layer for smooth NavHost slide animations
-            .padding(horizontal = 20.dp, vertical = 16.dp)
+            .padding(horizontal = rhythm.screenPaddingH, vertical = rhythm.screenPaddingV)
     ) {
         ScreenTitle(stringResource(R.string.keys_title))
 
@@ -87,10 +92,10 @@ fun KeysScreen(keyManager: KeyManager, prefs: SharedPreferences) {
                 Text(
                     text = keystoreErrorMsg,
                     color = MaterialTheme.colorScheme.error,
-                    fontSize = 13.sp
+                    fontSize = rhythm.bodySize
                 )
             }
-            Spacer(modifier = Modifier.height(8.dp))
+            Spacer(modifier = Modifier.height(rhythm.cardGap))
         }
 
         SlateCard {
@@ -101,7 +106,7 @@ fun KeysScreen(keyManager: KeyManager, prefs: SharedPreferences) {
                 singleLine = true,
                 visualTransformation = PasswordVisualTransformation()
             )
-            Spacer(modifier = Modifier.height(12.dp))
+            Spacer(modifier = Modifier.height(rhythm.groupGap))
             Button(
                 onClick = {
                     if (newKey.isNotBlank()) {
@@ -110,7 +115,7 @@ fun KeysScreen(keyManager: KeyManager, prefs: SharedPreferences) {
                         testResult = null
                         scope.launch {
                             val trimmedKey = newKey.trim()
-                            if (withContext(Dispatchers.IO) { keyManager.getKeys() }.contains(trimmedKey)) {
+                            if (withContext(Dispatchers.IO) { keyManager.getKeys(providerType) }.contains(trimmedKey)) {
                                 isTesting = false
                                 // Re-adding an existing key means the user is retrying it after a
                                 // failure — clear any invalid/rate-limit bench so the service can
@@ -121,7 +126,6 @@ fun KeysScreen(keyManager: KeyManager, prefs: SharedPreferences) {
                                 return@launch
                             }
                             val result = run {
-                                val providerType = ProviderType.sanitize(prefs.getString(PrefKeys.PROVIDER_TYPE, null))
                                 val provider = Providers.forType(providerType)
                                 val customEndpoint = (prefs.getString(PrefKeys.CUSTOM_ENDPOINT, "") ?: "").trim()
                                 when {
@@ -139,12 +143,13 @@ fun KeysScreen(keyManager: KeyManager, prefs: SharedPreferences) {
                             }
                             isTesting = false
                             if (result.isSuccess) {
-                                if (!withContext(Dispatchers.IO) { keyManager.addKey(trimmedKey) }) {
+                                if (!withContext(Dispatchers.IO) { keyManager.addKey(trimmedKey, providerType) }) {
                                     testResult = keystoreErrorMsg
                                     testSuccess = false
                                     return@launch
                                 }
-                                keys = withContext(Dispatchers.IO) { keyManager.getKeys() }
+                                ProviderModelsCache.invalidate(providerType)
+                                keys = withContext(Dispatchers.IO) { keyManager.getKeys(providerType) }
                                 newKey = ""
                                 testResult = validAddedMsg
                                 testSuccess = true
@@ -180,8 +185,8 @@ fun KeysScreen(keyManager: KeyManager, prefs: SharedPreferences) {
                 Text(
                     text = testResult!!,
                     color = if (testSuccess) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.error,
-                    fontSize = 13.sp,
-                    modifier = Modifier.padding(top = 8.dp)
+                    fontSize = rhythm.bodySize,
+                    modifier = Modifier.padding(top = rhythm.formGap)
                 )
             }
             val (apiKeyUrl, providerName) = when (prefs.getString(PrefKeys.PROVIDER_TYPE, ProviderType.GEMINI) ?: ProviderType.GEMINI) {
@@ -197,21 +202,21 @@ fun KeysScreen(keyManager: KeyManager, prefs: SharedPreferences) {
                 Text(
                     text = stringResource(R.string.keys_get_api_key, providerName),
                     color = MaterialTheme.colorScheme.primary,
-                    fontSize = 13.sp,
+                    fontSize = rhythm.bodySize,
                     modifier = Modifier
                         .clickable(interactionSource = null, indication = null) { uriHandler.openUri(apiKeyUrl) }
-                        .padding(top = 8.dp)
+                        .padding(top = rhythm.formGap)
                 )
             }
         }
 
-        Spacer(modifier = Modifier.height(8.dp))
+        Spacer(modifier = Modifier.height(rhythm.cardGap))
 
         if (keys.isNotEmpty()) {
             SlateCard(modifier = Modifier.weight(1f)) {
                 LazyColumn(
                     modifier = Modifier.fillMaxSize().clip(RoundedCornerShape(8.dp)),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(rhythm.listGap),
                     contentPadding = PaddingValues(bottom = 4.dp)
                 ) {
                     itemsIndexed(keys, key = { index, k -> "$index-${k.hashCode()}" }) { index, key ->
@@ -219,13 +224,13 @@ fun KeysScreen(keyManager: KeyManager, prefs: SharedPreferences) {
                             Text(
                                 text = "••••••••" + key.takeLast(4),
                                 fontWeight = FontWeight.Medium,
-                                fontSize = 15.sp,
+                                fontSize = rhythm.emphasisSize,
                                 color = MaterialTheme.colorScheme.onSurface,
                                 modifier = Modifier.weight(1f).semantics(mergeDescendants = true) {}
                             )
                             Text(
                                 text = stringResource(R.string.delete_confirm_button),
-                                fontSize = 13.sp,
+                                fontSize = rhythm.bodySize,
                                 fontWeight = FontWeight.Medium,
                                 color = MaterialTheme.colorScheme.error,
                                 modifier = Modifier.clickable(
@@ -248,7 +253,7 @@ fun KeysScreen(keyManager: KeyManager, prefs: SharedPreferences) {
                 ) {
                     Text(
                         text = stringResource(R.string.keys_empty),
-                        fontSize = 13.sp,
+                        fontSize = rhythm.bodySize,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
@@ -266,9 +271,10 @@ fun KeysScreen(keyManager: KeyManager, prefs: SharedPreferences) {
                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                     keyToDelete = null
                     scope.launch {
-                        val removed = withContext(Dispatchers.IO) { keyManager.removeKey(keyValue) }
+                        val removed = withContext(Dispatchers.IO) { keyManager.removeKey(keyValue, providerType) }
                         if (removed) {
-                            keys = withContext(Dispatchers.IO) { keyManager.getKeys() }
+                            ProviderModelsCache.invalidate(providerType)
+                            keys = withContext(Dispatchers.IO) { keyManager.getKeys(providerType) }
                         } else {
                             testResult = keystoreErrorMsg
                             testSuccess = false

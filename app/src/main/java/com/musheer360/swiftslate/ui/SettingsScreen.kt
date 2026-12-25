@@ -20,8 +20,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalLocale
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -49,6 +51,7 @@ import com.musheer360.swiftslate.model.PrefKeys
 import com.musheer360.swiftslate.model.ProviderType
 import com.musheer360.swiftslate.provider.EndpointValidator
 import com.musheer360.swiftslate.provider.GroqConfig
+import com.musheer360.swiftslate.ui.components.LocalSlateRhythm
 import com.musheer360.swiftslate.ui.components.ScreenTitle
 import com.musheer360.swiftslate.ui.components.SlateCard
 import com.musheer360.swiftslate.ui.components.SlateDivider
@@ -62,8 +65,8 @@ fun SettingsScreen(commandManager: CommandManager, prefs: SharedPreferences, key
     val uriHandler = LocalUriHandler.current
 
     val scope = rememberCoroutineScope()
-    var saveEndpointJob by remember { mutableStateOf<Job?>(null) }
     var saveModelJob by remember { mutableStateOf<Job?>(null) }
+    var modelFetchJob by remember { mutableStateOf<Job?>(null) }
 
     var providerType by remember { mutableStateOf(prefs.getString(PrefKeys.PROVIDER_TYPE, ProviderType.GEMINI) ?: ProviderType.GEMINI) }
     var providerExpanded by remember { mutableStateOf(false) }
@@ -88,13 +91,15 @@ fun SettingsScreen(commandManager: CommandManager, prefs: SharedPreferences, key
     var fetchSuccess by remember { mutableStateOf(false) }
     var isFetchingGeminiModels by remember { mutableStateOf(false) }
     var isFetchingGroqModels by remember { mutableStateOf(false) }
+    var geminiFetchError by remember { mutableStateOf<String?>(null) }
+    var groqFetchError by remember { mutableStateOf<String?>(null) }
     var apiKeys by remember { mutableStateOf<List<String>>(emptyList()) }
     val openAIClient = remember { OpenAICompatibleClient() }
     val geminiClient = remember { GeminiClient() }
 
     var triggerPrefix by remember { mutableStateOf(commandManager.getTriggerPrefix()) }
     var prefixError by remember { mutableStateOf<String?>(null) }
-    var temperature by remember { mutableStateOf(prefs.getFloat(PrefKeys.TEMPERATURE, 0.5f)) }
+    var temperature by remember { mutableFloatStateOf(prefs.getFloat(PrefKeys.TEMPERATURE, 0.5f)) }
 
     // Proxy settings. Applied globally to every API request via ProxyManager.
     var proxyEnabled by remember { mutableStateOf(prefs.getBoolean(PrefKeys.PROXY_ENABLED, false)) }
@@ -114,13 +119,22 @@ fun SettingsScreen(commandManager: CommandManager, prefs: SharedPreferences, key
     val modelsLoadedMsg = stringResource(R.string.settings_fetch_models_success)
     val modelsEmptyMsg = stringResource(R.string.settings_fetch_models_empty)
     val modelsFailedMsg = stringResource(R.string.settings_fetch_models_failed)
+    val modelsLoadFailedMsg = stringResource(R.string.settings_models_load_failed)
+    val modelsEmptyProviderMsg = stringResource(R.string.settings_models_empty_provider)
     val signinRequiredMsg = stringResource(R.string.error_provider_auth_required)
 
-    // Registered keys are decrypted through the Keystore — load off the main thread, as
-    // KeysScreen does. The first key is sent as Bearer when fetching models; keyless local
-    // servers get no header at all.
-    LaunchedEffect(Unit) {
-        apiKeys = withContext(Dispatchers.IO) { keyManager.getKeys() }
+    // Registered keys are decrypted through the Keystore — load off the main thread, and reload
+    // whenever the provider changes because key storage is per provider. Blank synchronously so
+    // the auto-fetch effect cannot send the previous provider's key to the new endpoint.
+    LaunchedEffect(providerType) {
+        modelFetchJob?.cancel()
+        modelFetchJob = null
+        isFetchingGeminiModels = false
+        isFetchingGroqModels = false
+        geminiFetchError = null
+        groqFetchError = null
+        apiKeys = emptyList()
+        apiKeys = withContext(Dispatchers.IO) { keyManager.getKeys(providerType) }
     }
 
     // Fetches one provider's live model list (issue #148). Groq rides the existing
@@ -133,46 +147,87 @@ fun SettingsScreen(commandManager: CommandManager, prefs: SharedPreferences, key
         if (isGemini && isFetchingGeminiModels) return
         if (!isGemini && isFetchingGroqModels) return
 
-        val key = apiKeys.firstOrNull() ?: return
+        val keysToTry = apiKeys.ifEmpty { return }
 
-        if (isGemini) isFetchingGeminiModels = true else isFetchingGroqModels = true
-        scope.launch {
-            val result = withContext(Dispatchers.IO) {
+        if (isGemini) {
+            geminiFetchError = null
+            isFetchingGeminiModels = true
+        } else {
+            groqFetchError = null
+            isFetchingGroqModels = true
+        }
+        val launchedJob = scope.launch {
+            val thisJob = coroutineContext[Job]
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    var lastResult: Result<List<String>> = Result.success(emptyList())
+                    for (key in keysToTry) {
+                        val attempt = if (isGemini) {
+                            geminiClient.fetchModels(key)
+                        } else {
+                            openAIClient.fetchModels(key, GroqConfig.ENDPOINT, includeFallbackPaths = false).map { ids ->
+                                ids.filter { GroqModels.isChatCandidate(it) }
+                            }
+                        }
+                        lastResult = attempt
+                        if (attempt.isSuccess) break
+                        val msg = attempt.exceptionOrNull()?.message?.lowercase().orEmpty()
+                        val isAuthError = msg.contains("invalid api key") ||
+                            msg.contains("api key not valid") ||
+                            msg.contains("api_key_invalid") ||
+                            msg.contains("invalid_api_key") ||
+                            msg.contains("incorrect api key") ||
+                            msg.contains("unauthorized") ||
+                            msg.contains("permission") ||
+                            msg.contains("forbidden") ||
+                            msg.contains("401") ||
+                            msg.contains("403")
+                        if (!isAuthError) break
+                    }
+                    lastResult
+                }
+                val models = result.getOrNull().orEmpty()
+                val success = result.isSuccess && models.isNotEmpty()
+                val currentModels = if (isGemini) geminiModelList else groqModelList
+                val toCache = if (success) models else (ProviderModelsCache.get(type)?.models ?: currentModels)
+                ProviderModelsCache.put(type, ProviderModelsCache.Entry(toCache, attempted = true))
                 if (isGemini) {
-                    geminiClient.fetchModels(key)
+                    if (success) {
+                        geminiFetchError = null
+                        geminiModelList = models
+                        if (selectedModel.isBlank() && models.isNotEmpty()) {
+                            val pick = preferredModel(models, GeminiModels.DEFAULT)
+                            selectedModel = pick
+                            prefs.edit().putString(PrefKeys.GEMINI_MODEL, pick).apply()
+                        }
+                    } else if (result.isFailure) {
+                        geminiFetchError = modelsLoadFailedMsg
+                    } else {
+                        geminiFetchError = null
+                    }
                 } else {
-                    openAIClient.fetchModels(key, GroqConfig.ENDPOINT).map { ids ->
-                        ids.filter { GroqModels.isChatCandidate(it) }
+                    if (success) {
+                        groqFetchError = null
+                        groqModelList = models
+                        if (groqModel.isBlank() && models.isNotEmpty()) {
+                            val pick = preferredModel(models, GroqModels.DEFAULT)
+                            groqModel = pick
+                            prefs.edit().putString(PrefKeys.GROQ_MODEL, pick).apply()
+                        }
+                    } else if (result.isFailure) {
+                        groqFetchError = modelsLoadFailedMsg
+                    } else {
+                        groqFetchError = null
                     }
                 }
-            }
-            val models = result.getOrNull().orEmpty()
-            val success = result.isSuccess && models.isNotEmpty()
-            val currentModels = if (isGemini) geminiModelList else groqModelList
-            val toCache = if (success) models else (ProviderModelsCache.get(type)?.models ?: currentModels)
-            ProviderModelsCache.put(type, ProviderModelsCache.Entry(toCache, attempted = true))
-            if (isGemini) {
-                isFetchingGeminiModels = false
-                if (success) {
-                    geminiModelList = models
-                    if (selectedModel.isBlank() && models.isNotEmpty()) {
-                        val pick = preferredModel(models, GeminiModels.DEFAULT)
-                        selectedModel = pick
-                        prefs.edit().putString(PrefKeys.GEMINI_MODEL, pick).apply()
-                    }
-                }
-            } else {
-                isFetchingGroqModels = false
-                if (success) {
-                    groqModelList = models
-                    if (groqModel.isBlank() && models.isNotEmpty()) {
-                        val pick = preferredModel(models, GroqModels.DEFAULT)
-                        groqModel = pick
-                        prefs.edit().putString(PrefKeys.GROQ_MODEL, pick).apply()
-                    }
+            } finally {
+                if (modelFetchJob === thisJob) {
+                    if (isGemini) isFetchingGeminiModels = false else isFetchingGroqModels = false
+                    modelFetchJob = null
                 }
             }
         }
+        modelFetchJob = launchedJob
     }
 
     // Auto-fetch once per session per provider (issue #148): fires when Settings shows
@@ -193,20 +248,21 @@ fun SettingsScreen(commandManager: CommandManager, prefs: SharedPreferences, key
 
     DisposableEffect(Unit) {
         onDispose {
-            saveEndpointJob?.cancel()
             saveModelJob?.cancel()
             val editor = prefs.edit()
             var needsWrite = false
-            if (customEndpoint != (prefs.getString(PrefKeys.CUSTOM_ENDPOINT, "") ?: "")) {
-                val isValid = customEndpoint.isBlank() ||
-                    EndpointValidator.validate(customEndpoint) == EndpointValidator.Error.NONE
+            val trimmedEndpoint = customEndpoint.trim()
+            if (trimmedEndpoint != (prefs.getString(PrefKeys.CUSTOM_ENDPOINT, "") ?: "")) {
+                val isValid = trimmedEndpoint.isBlank() ||
+                    EndpointValidator.validate(trimmedEndpoint) == EndpointValidator.Error.NONE
                 if (isValid) {
-                    editor.putString(PrefKeys.CUSTOM_ENDPOINT, customEndpoint)
+                    editor.putString(PrefKeys.CUSTOM_ENDPOINT, trimmedEndpoint)
                     needsWrite = true
                 }
             }
-            if (customModel != (prefs.getString(PrefKeys.CUSTOM_MODEL, "") ?: "")) {
-                editor.putString(PrefKeys.CUSTOM_MODEL, customModel)
+            val trimmedModel = customModel.trim()
+            if (trimmedModel != (prefs.getString(PrefKeys.CUSTOM_MODEL, "") ?: "")) {
+                editor.putString(PrefKeys.CUSTOM_MODEL, trimmedModel)
                 needsWrite = true
             }
             if (needsWrite) editor.apply()
@@ -261,34 +317,31 @@ fun SettingsScreen(commandManager: CommandManager, prefs: SharedPreferences, key
         }
     }
 
-    BoxWithConstraints(
+    val rhythm = LocalSlateRhythm.current
+    // Local compact layout (cn-zh): small screens / large fonts get tighter cards,
+    // and the whole settings column scrolls so the About card stays reachable
+    // (the local Proxy card makes the content taller than upstream's).
+    val isCompact = LocalConfiguration.current.screenHeightDp < 760
+    val cardSpacing = if (isCompact) 6.dp else rhythm.cardGap
+    val cardPadding = if (isCompact) 12.dp else rhythm.cardPadding
+
+    Column(
         modifier = Modifier
             .fillMaxSize()
             .graphicsLayer { }
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = rhythm.screenPaddingH, vertical = rhythm.screenPaddingV)
     ) {
-        val isCompact = maxHeight < 760.dp
-        val cardSpacing = if (isCompact) 6.dp else 16.dp
-        val cardPadding = if (isCompact) PaddingValues(12.dp) else PaddingValues(16.dp)
+        ScreenTitle(stringResource(R.string.settings_title))
 
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                // 修复：之前这里没有滚动修饰符，内容超出屏幕的部分根本点不到
-                //（小屏/大字体下"关于"卡片直接掉出可视区）。weight 在可滚动容器里
-                // 不会分配空间，所以"关于"卡片的 weight 也一并去掉，改为内容自适应。
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp, vertical = 16.dp)
-        ) {
-            ScreenTitle(stringResource(R.string.settings_title), bottomPadding = if (isCompact) 8.dp else 16.dp)
-
-            // Card 1: Provider + Model
-            SlateCard(contentPadding = cardPadding) {
+        // Card 1: Provider + Model
+        SlateCard(contentPadding = cardPadding) {
             Text(
                 text = stringResource(R.string.settings_provider_title),
-                fontSize = 13.sp,
+                fontSize = rhythm.bodySize,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
-            Spacer(modifier = Modifier.height(if (isCompact) 4.dp else 8.dp))
+            Spacer(modifier = Modifier.height(rhythm.formGap))
             ExposedDropdownMenuBox(
                 expanded = providerExpanded,
                 onExpandedChange = { providerExpanded = !providerExpanded }
@@ -379,14 +432,14 @@ fun SettingsScreen(commandManager: CommandManager, prefs: SharedPreferences, key
                     )
                 }
             }
-            Spacer(modifier = Modifier.height(if (isCompact) 6.dp else 8.dp))
+            Spacer(modifier = Modifier.height(rhythm.formGap))
             if (providerType == ProviderType.GEMINI) {
                 Text(
                     text = stringResource(R.string.settings_model_title),
-                    fontSize = 13.sp,
+                    fontSize = rhythm.bodySize,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                Spacer(modifier = Modifier.height(if (isCompact) 4.dp else 8.dp))
+                Spacer(modifier = Modifier.height(rhythm.formGap))
                 DynamicModelDropdown(
                     selectedModel = if (apiKeys.isEmpty() || selectedModel.isBlank()) "" else selectedModel,
                     enabled = apiKeys.isNotEmpty(),
@@ -406,15 +459,17 @@ fun SettingsScreen(commandManager: CommandManager, prefs: SharedPreferences, key
                     },
                     onDismiss = { modelExpanded = false },
                     isFetching = isFetchingGeminiModels,
-                    fetchingText = fetchingModelsMsg
+                    fetchingText = fetchingModelsMsg,
+                    fetchError = geminiFetchError,
+                    emptyText = modelsEmptyProviderMsg
                 )
             } else if (providerType == ProviderType.GROQ) {
                 Text(
                     text = stringResource(R.string.settings_model_title),
-                    fontSize = 13.sp,
+                    fontSize = rhythm.bodySize,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                Spacer(modifier = Modifier.height(6.dp))
+                Spacer(modifier = Modifier.height(rhythm.formGap))
                 DynamicModelDropdown(
                     selectedModel = if (apiKeys.isEmpty() || groqModel.isBlank()) "" else groqModel,
                     enabled = apiKeys.isNotEmpty(),
@@ -434,7 +489,9 @@ fun SettingsScreen(commandManager: CommandManager, prefs: SharedPreferences, key
                     },
                     onDismiss = { groqModelExpanded = false },
                     isFetching = isFetchingGroqModels,
-                    fetchingText = fetchingModelsMsg
+                    fetchingText = fetchingModelsMsg,
+                    fetchError = groqFetchError,
+                    emptyText = modelsEmptyProviderMsg
                 )
             } else if (Providers.forType(providerType) is FixedOpenAIConfig) {
                 // DeepSeek / Qwen / Zhipu / Kimi: fixed endpoint, model list from /models.
@@ -447,30 +504,30 @@ fun SettingsScreen(commandManager: CommandManager, prefs: SharedPreferences, key
             } else {
                 Text(
                     text = stringResource(R.string.settings_endpoint_title),
-                    fontSize = 13.sp,
+                    fontSize = rhythm.bodySize,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                Spacer(modifier = Modifier.height(8.dp))
+                Spacer(modifier = Modifier.height(rhythm.formGap))
                 SlateTextField(
                     value = customEndpoint,
                     onValueChange = {
+                        val trimmed = it.trim()
                         customEndpoint = it
                         // The endpoint changed — a previously fetched model list no longer
                         // describes this server.
                         customModels = emptyList()
                         fetchMessage = null
                         endpointError = when {
-                            it.isBlank() -> null
-                            it.contains(" ") -> endpointErrorSpaces
-                            EndpointValidator.validate(it) == EndpointValidator.Error.NONE -> null
+                            trimmed.isBlank() -> null
+                            trimmed.contains(" ") -> endpointErrorSpaces
+                            EndpointValidator.validate(trimmed) == EndpointValidator.Error.NONE -> null
                             else -> endpointErrorScheme
                         }
                         if (endpointError == null) {
-                            saveEndpointJob?.cancel()
-                            saveEndpointJob = scope.launch {
-                                delay(500)
-                                prefs.edit().putString(PrefKeys.CUSTOM_ENDPOINT, it).remove(PrefKeys.STRUCTURED_OUTPUT_DISABLED_AT).apply()
-                            }
+                            prefs.edit()
+                                .putString(PrefKeys.CUSTOM_ENDPOINT, trimmed)
+                                .remove(PrefKeys.STRUCTURED_OUTPUT_DISABLED_AT)
+                                .apply()
                         }
                     },
                     placeholder = { Text(stringResource(R.string.settings_endpoint_placeholder)) },
@@ -481,17 +538,17 @@ fun SettingsScreen(commandManager: CommandManager, prefs: SharedPreferences, key
                     Text(
                         text = msg,
                         color = MaterialTheme.colorScheme.error,
-                        fontSize = 13.sp,
-                        modifier = Modifier.padding(top = 8.dp)
+                        fontSize = rhythm.bodySize,
+                        modifier = Modifier.padding(top = rhythm.formGap)
                     )
                 }
-                Spacer(modifier = Modifier.height(8.dp))
+                Spacer(modifier = Modifier.height(rhythm.formGap))
                 Text(
                     text = stringResource(R.string.settings_model_title),
-                    fontSize = 13.sp,
+                    fontSize = rhythm.bodySize,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                Spacer(modifier = Modifier.height(8.dp))
+                Spacer(modifier = Modifier.height(rhythm.formGap))
                 if (customModels.isNotEmpty()) {
                     ExposedDropdownMenuBox(
                         expanded = customModelExpanded,
@@ -561,7 +618,7 @@ fun SettingsScreen(commandManager: CommandManager, prefs: SharedPreferences, key
                             fetchMessage = null
                             scope.launch {
                                 val result = withContext(Dispatchers.IO) {
-                                    openAIClient.fetchModels(apiKeys.firstOrNull(), customEndpoint)
+                                    openAIClient.fetchModels(apiKeys.firstOrNull(), customEndpoint.trim())
                                 }
                                 isFetchingModels = false
                                 result.onSuccess { ids ->
@@ -572,6 +629,15 @@ fun SettingsScreen(commandManager: CommandManager, prefs: SharedPreferences, key
                                     } else {
                                         customModels = ids
                                         customModelExpanded = false
+                                        if (customModel.isBlank()) {
+                                            val firstModel = ids.first()
+                                            customModel = firstModel
+                                            saveModelJob?.cancel()
+                                            prefs.edit()
+                                                .putString(PrefKeys.CUSTOM_MODEL, firstModel)
+                                                .remove(PrefKeys.STRUCTURED_OUTPUT_DISABLED_AT)
+                                                .apply()
+                                        }
                                         fetchMessage = String.format(modelsLoadedMsg, ids.size)
                                         fetchSuccess = true
                                     }
@@ -587,7 +653,7 @@ fun SettingsScreen(commandManager: CommandManager, prefs: SharedPreferences, key
                                 }
                             }
                         },
-                        enabled = customEndpoint.isNotBlank() && endpointError == null && !isFetchingModels
+                        enabled = customEndpoint.trim().isNotBlank() && endpointError == null && !isFetchingModels
                     ) {
                         Text(if (isFetchingModels) fetchingModelsMsg else fetchModelsMsg)
                     }
@@ -596,30 +662,30 @@ fun SettingsScreen(commandManager: CommandManager, prefs: SharedPreferences, key
                     Text(
                         text = msg,
                         color = if (fetchSuccess) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
-                        fontSize = 13.sp,
-                        modifier = Modifier.padding(top = 4.dp)
+                        fontSize = rhythm.bodySize,
+                        modifier = Modifier.padding(top = rhythm.tightGap)
                     )
                 }
             }
-            Spacer(modifier = Modifier.height(if (isCompact) 6.dp else 10.dp))
+            Spacer(modifier = Modifier.height(rhythm.formGap))
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
                     text = stringResource(R.string.settings_temperature_title),
-                    fontSize = 13.sp,
+                    fontSize = rhythm.bodySize,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Spacer(modifier = Modifier.weight(1f))
                 Text(
-                    text = String.format("%.1f", temperature),
-                    fontSize = 15.sp,
+                    text = String.format(LocalLocale.current.platformLocale, "%.1f", temperature),
+                    fontSize = rhythm.emphasisSize,
                     fontWeight = FontWeight.Medium,
                     color = MaterialTheme.colorScheme.onSurface
                 )
             }
-            Spacer(modifier = Modifier.height(if (isCompact) 6.dp else 12.dp))
+            Spacer(modifier = Modifier.height(rhythm.sliderGap))
             Slider(
                 value = temperature,
                 onValueChange = {
@@ -634,17 +700,17 @@ fun SettingsScreen(commandManager: CommandManager, prefs: SharedPreferences, key
                 },
                 valueRange = 0f..2f,
                 steps = 19,
-                modifier = Modifier.fillMaxWidth().height(if (isCompact) 24.dp else 26.dp),
+                modifier = Modifier.fillMaxWidth().height(rhythm.sliderHeight),
                 colors = SliderDefaults.colors(
                     thumbColor = MaterialTheme.colorScheme.primary,
                     activeTrackColor = MaterialTheme.colorScheme.primary,
                     inactiveTrackColor = MaterialTheme.colorScheme.outline
                 )
             )
-            Spacer(modifier = Modifier.height(if (isCompact) 4.dp else 8.dp))
+            Spacer(modifier = Modifier.height(rhythm.tightGap))
         }
 
-        Spacer(modifier = Modifier.height(cardSpacing))
+        Spacer(modifier = Modifier.height(rhythm.cardGap))
 
         // Card 2: Proxy — routes ALL API traffic (every provider) through an
         // HTTP/SOCKS5 proxy, e.g. a local Clash/V2RayNG (127.0.0.1:7890).
@@ -770,7 +836,7 @@ fun SettingsScreen(commandManager: CommandManager, prefs: SharedPreferences, key
             ) {
                 Text(
                     text = stringResource(R.string.settings_trigger_prefix_desc, triggerPrefix),
-                    fontSize = 13.sp,
+                    fontSize = rhythm.bodySize,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.weight(1f).padding(end = 16.dp)
                 )
@@ -798,22 +864,22 @@ fun SettingsScreen(commandManager: CommandManager, prefs: SharedPreferences, key
                 Text(
                     text = msg,
                     color = MaterialTheme.colorScheme.error,
-                    fontSize = 13.sp,
-                    modifier = Modifier.padding(top = 8.dp)
+                    fontSize = rhythm.bodySize,
+                    modifier = Modifier.padding(top = rhythm.formGap)
                 )
             }
         }
 
-        Spacer(modifier = Modifier.height(cardSpacing))
+        Spacer(modifier = Modifier.height(rhythm.cardGap))
 
         // Card 4: Backup
         SlateCard(contentPadding = cardPadding) {
             Text(
                 text = stringResource(R.string.backup_desc),
-                fontSize = 13.sp,
+                fontSize = rhythm.bodySize,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
-            Spacer(modifier = Modifier.height(if (isCompact) 8.dp else 16.dp))
+            Spacer(modifier = Modifier.height(rhythm.groupGap))
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -825,7 +891,7 @@ fun SettingsScreen(commandManager: CommandManager, prefs: SharedPreferences, key
                         exportLauncher.launch("swiftslate-commands.json")
                     },
                     shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier.weight(1f).heightIn(min = if (isCompact) 42.dp else 48.dp)
+                    modifier = Modifier.weight(1f).heightIn(min = 48.dp)
                 ) {
                     Text(stringResource(R.string.backup_export))
                 }
@@ -836,7 +902,7 @@ fun SettingsScreen(commandManager: CommandManager, prefs: SharedPreferences, key
                         showImportConfirm = true
                     },
                     shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier.weight(1f).heightIn(min = if (isCompact) 42.dp else 48.dp)
+                    modifier = Modifier.weight(1f).heightIn(min = 48.dp)
                 ) {
                     Text(stringResource(R.string.backup_import))
                 }
@@ -873,26 +939,26 @@ fun SettingsScreen(commandManager: CommandManager, prefs: SharedPreferences, key
                 Text(
                     text = msg,
                     color = if (backupSuccess) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.error,
-                    fontSize = 13.sp,
-                    modifier = Modifier.padding(top = 8.dp)
+                    fontSize = rhythm.bodySize,
+                    modifier = Modifier.padding(top = rhythm.formGap)
                 )
             }
         }
 
-        Spacer(modifier = Modifier.height(cardSpacing))
+        Spacer(modifier = Modifier.height(rhythm.cardGap))
 
         // Card 5: About
         SlateCard(contentPadding = cardPadding) {
             Text(
                 text = stringResource(R.string.app_name) + " v" + BuildConfig.VERSION_NAME,
-                fontSize = 15.sp,
+                fontSize = rhythm.emphasisSize,
                 fontWeight = FontWeight.Medium,
                 color = MaterialTheme.colorScheme.onSurface
             )
             Spacer(modifier = Modifier.height(if (isCompact) 2.dp else 4.dp))
             Text(
                 text = stringResource(R.string.settings_check_updates),
-                fontSize = 13.sp,
+                fontSize = rhythm.bodySize,
                 color = MaterialTheme.colorScheme.primary,
                 modifier = Modifier.clickable(interactionSource = null, indication = null) {
                     uriHandler.openUri("https://github.com/guoxpeng/SwiftSlate-cn/releases/latest")
@@ -903,13 +969,13 @@ fun SettingsScreen(commandManager: CommandManager, prefs: SharedPreferences, key
             Spacer(modifier = Modifier.height(12.dp))
             Text(
                 text = stringResource(R.string.settings_made_by),
-                fontSize = 13.sp,
+                fontSize = rhythm.bodySize,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             Spacer(modifier = Modifier.height(if (isCompact) 2.dp else 4.dp))
             Text(
                 text = stringResource(R.string.settings_sponsor),
-                fontSize = 13.sp,
+                fontSize = rhythm.bodySize,
                 color = MaterialTheme.colorScheme.primary,
                 modifier = Modifier.clickable(interactionSource = null, indication = null) {
                     uriHandler.openUri("https://github.com/sponsors/Musheer360")
@@ -917,7 +983,6 @@ fun SettingsScreen(commandManager: CommandManager, prefs: SharedPreferences, key
             )
         }
     }
-}
 
     if (showImportConfirm) {
         AlertDialog(
@@ -1044,8 +1109,11 @@ private fun DynamicModelDropdown(
     onSelect: (String) -> Unit,
     onDismiss: () -> Unit,
     isFetching: Boolean,
-    fetchingText: String
+    fetchingText: String,
+    fetchError: String?,
+    emptyText: String
 ) {
+    val rhythm = LocalSlateRhythm.current
     ExposedDropdownMenuBox(
         expanded = expanded && enabled,
         onExpandedChange = { if (enabled) onExpandedChange(it) }
@@ -1080,7 +1148,7 @@ private fun DynamicModelDropdown(
                                 Spacer(modifier = Modifier.width(10.dp))
                                 Text(
                                     text = fetchingText,
-                                    fontSize = 13.sp,
+                                    fontSize = rhythm.bodySize,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
@@ -1091,6 +1159,23 @@ private fun DynamicModelDropdown(
                     if (models.isNotEmpty()) {
                         SlateDivider()
                     }
+                }
+                if (!isFetching && models.isEmpty()) {
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = fetchError ?: emptyText,
+                                fontSize = rhythm.bodySize,
+                                color = if (fetchError != null) {
+                                    MaterialTheme.colorScheme.error
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                }
+                            )
+                        },
+                        onClick = {},
+                        enabled = false
+                    )
                 }
                 models.forEach { id ->
                     DropdownMenuItem(

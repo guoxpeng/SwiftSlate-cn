@@ -282,4 +282,55 @@ class ApiClientUtilsTest {
         assertEquals(emptyList<String>(), ApiClientUtils.parseModelIds("""{"data":[]}"""))
         assertEquals(emptyList<String>(), ApiClientUtils.parseModelIds("""{"something":"else"}"""))
     }
+
+    // --- buildModelProbePaths (issue #209) ---
+
+    @Test
+    fun buildModelProbePaths_respectsFallbackFlagAndV1Suffix() {
+        assertEquals(
+            listOf("https://api.groq.com/openai/v1/models"),
+            OpenAICompatibleClient.buildModelProbePaths("https://api.groq.com/openai/v1/", includeFallbackPaths = false)
+        )
+        assertEquals(
+            listOf(
+                "http://localhost:8080/v1/models",
+                "http://localhost:8080/v1/api/tags",
+                "http://localhost:8080/v1/api/models"
+            ),
+            OpenAICompatibleClient.buildModelProbePaths("http://localhost:8080/v1", includeFallbackPaths = true)
+        )
+        assertEquals(
+            listOf(
+                "http://localhost:11434/v1/models",
+                "http://localhost:11434/models",
+                "http://localhost:11434/api/tags",
+                "http://localhost:11434/api/models"
+            ),
+            OpenAICompatibleClient.buildModelProbePaths("http://localhost:11434", includeFallbackPaths = true)
+        )
+    }
+
+    // --- isUnsupportedTemperatureError (issue #187) ---
+
+    @Test
+    fun isUnsupportedTemperatureError_matchesRejectionMessages() {
+        assertTrue(
+            ApiClientUtils.isUnsupportedTemperatureError(
+                "HTTP_400: Unsupported value: 'temperature' does not support 0.5 with this model. Only the default (1) value is supported."
+            )
+        )
+        assertTrue(
+            ApiClientUtils.isUnsupportedTemperatureError(
+                "Unsupported parameter: 'temperature' is not supported with this model."
+            )
+        )
+        assertTrue(
+            ApiClientUtils.isUnsupportedTemperatureError(
+                "Invalid temperature: only the default value is allowed"
+            )
+        )
+        assertFalse(ApiClientUtils.isUnsupportedTemperatureError(""))
+        assertFalse(ApiClientUtils.isUnsupportedTemperatureError("HTTP_400: max_tokens is not supported"))
+        assertFalse(ApiClientUtils.isUnsupportedTemperatureError("Temperature sensor reading failed"))
+    }
 }
